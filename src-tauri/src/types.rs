@@ -127,4 +127,9 @@ pub struct Member {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectManifest {
     pub members: Vec<Member>,
+    /// The project's invite code, stored once so it stays stable across reloads.
+    /// It seeds the P2P encryption key, so if it changed on every restart, peers
+    /// could never stay connected. `#[serde(default)]` keeps old manifests valid.
+    #[serde(default)]
+    pub invite_code: Option<String>,
 }

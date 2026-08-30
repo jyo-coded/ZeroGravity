@@ -244,9 +244,12 @@ async fn request_sync_if_empty(
     if !project_is_empty(&root) {
         return;
     }
-    // Claim the pull before awaiting the reply, so two peers connecting at once
-    // cannot both start sending us the same project.
-    *node.sync_pulled.write().await = true;
+    // Deliberately NOT latched here. Latching on send meant a transfer that died
+    // mid-flight — a dropped link, a peer that quit — could never be retried: the
+    // folder stayed empty and every later handshake was refused by our own guard.
+    // The latch now happens on SyncDone, so a failed pull is always recoverable.
+    // Worst case two peers each send a snapshot; the writes are identical, which
+    // is far cheaper than never syncing at all.
     info!("Project folder is empty — requesting a snapshot from peer");
     let _ = tx.send(NetworkMessage::SyncRequest).await;
 }
@@ -340,9 +343,14 @@ pub struct NetworkNode {
     pub frame_cipher: RwLock<Option<XChaCha20Poly1305>>,
     /// T1: our bound TCP listen port (for manual WAN connect-by-address).
     pub tcp_port: RwLock<u16>,
-    /// Set once we have pulled a project snapshot from some peer, so connecting
-    /// to a second teammate does not trigger a redundant second transfer.
+    /// Set once a project snapshot has fully landed, so connecting to a second
+    /// teammate does not trigger a redundant transfer. Latched on SyncDone, never
+    /// on send — an interrupted pull must stay retryable.
     pub sync_pulled: RwLock<bool>,
+    /// Whether this process has already bound its TCP/UDP sockets. `start` is
+    /// called again on every project switch (and twice per mount under React
+    /// StrictMode); rebinding leaked listeners and broke live connections.
+    pub sockets_bound: RwLock<bool>,
 }
 
 /// Derive the shared frame cipher. Deterministic across peers: the salt is
@@ -414,6 +422,7 @@ impl NetworkNode {
             frame_cipher: RwLock::new(None),
             tcp_port: RwLock::new(0),
             sync_pulled: RwLock::new(false),
+            sockets_bound: RwLock::new(false),
         }
     }
 
@@ -428,10 +437,27 @@ impl NetworkNode {
         hasher.update(invite_code.as_bytes());
         let hash = format!("{:x}", hasher.finalize());
 
+        // Session identity is always refreshed — rejoining under a different code
+        // must re-key the mesh even though the listeners below are reused.
         *node.invite_hash.write().await = hash.clone();
         *node.identity.write().await = Some(identity.clone());
         // T0-8: derive the shared frame cipher for this project session
         *node.frame_cipher.write().await = derive_frame_cipher(invite_code, passphrase);
+
+        // Bind the sockets exactly once per process. Without this guard every
+        // repeat call bound another TCP listener and raced for UDP 47000 — React
+        // StrictMode alone drove it to twenty starts and sixteen live listeners,
+        // and the churn tore down connections mid-transfer. The rebind also
+        // produced the "Could not bind UDP discovery port" error that looked like
+        // a port conflict with another app but was this function fighting itself.
+        {
+            let mut started = node.sockets_bound.write().await;
+            if *started {
+                info!("P2P network already running — refreshed session keys only");
+                return Ok(());
+            }
+            *started = true;
+        }
 
         // Bind TCP Listener
         let listener = TcpListener::bind("0.0.0.0:0").await?;
@@ -720,8 +746,21 @@ impl NetworkNode {
                             username,
                             avatar_color,
                         } => {
-                            // Dedup (see Handshake arm): reject a redundant link to a
-                            // peer we already hold, leaving pid empty so cleanup is a no-op.
+                            // Both ends send Handshake on connect, so each end also
+                            // receives an Ack for a peer it already registered from
+                            // that very handshake. That is this link completing, not
+                            // a second one. Treating it as a duplicate tore down
+                            // every session the instant it formed — the peer appeared
+                            // and vanished on a two-second loop as discovery
+                            // re-dialled, which is the flicker this guard caused.
+                            if pid_r.read().await.as_str() == id {
+                                continue;
+                            }
+
+                            // A genuinely redundant link: we already hold this peer
+                            // via a different connection (lost dial tie-break, or a
+                            // reconnect). Drop it, leaving pid empty so the writer's
+                            // cleanup is a no-op and the live link is untouched.
                             if node_r.connections.read().await.contains_key(&id) {
                                 warn!("Duplicate ack from peer {} — dropping redundant link", id);
                                 break;
@@ -930,6 +969,9 @@ impl NetworkNode {
                             }
                         }
                         NetworkMessage::SyncDone { count } => {
+                            // Latch only now that the snapshot actually landed, so
+                            // an interrupted transfer can be retried on reconnect.
+                            *node_r.sync_pulled.write().await = true;
                             info!("Project snapshot received: {} file(s)", count);
                             let _ = app_r.emit(
                                 "project://synced",

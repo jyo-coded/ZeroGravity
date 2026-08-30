@@ -287,51 +287,79 @@ pub async fn create_project(
     name: String,
     passphrase: String,
     root_path: String,
+    invite_code: Option<String>,
     state: State<'_, AppState>,
     app: AppHandle,
 ) -> Result<Project, String> {
     let root = PathBuf::from(&root_path);
-    let invite_code = generate_invite_code();
+    let owner = state
+        .identity
+        .lock()
+        .await
+        .as_ref()
+        .map(|i| i.username.clone())
+        .unwrap_or_default();
 
-    let project = Project {
-        id: format!("proj_{}", uuid::Uuid::new_v4()),
-        name,
-        invite_code,
-        root_path: root_path.clone(),
-        created_at: Utc::now(),
-        owner: state
-            .identity
-            .lock()
-            .await
-            .as_ref()
-            .map(|i| i.username.clone())
-            .unwrap_or_default(),
-    };
-
-    // Open or create the changelog — if decryption fails (wrong passphrase for existing file),
+    // The changelog opens (or creates) the .0g directory; do this first so the
+    // manifest below has somewhere to live and a wrong passphrase fails early.
     let cl = Changelog::open(&root, &passphrase).await.map_err(|e| {
         format!(
             "Could not unlock this 0G changelog. Check the passphrase. {}",
             e
         )
     })?;
-    // Rename the undecryptable file rather than deleting it — preserves data
 
+    // Invite code must be STABLE for a project — it seeds the P2P encryption key,
+    // and regenerating it on every reload was silently changing that key so peers
+    // could never stay connected. Priority: the code already saved in the
+    // manifest, then whatever the caller passed (a reopen carrying its old code),
+    // and only as a last resort a freshly generated one. Whichever we settle on
+    // is written back so it never changes again.
     let manifest_path = root.join(".0g").join("manifest.json");
-    if !manifest_path.exists() {
-        let manifest = ProjectManifest {
-            members: vec![Member {
-                username: project.owner.clone(),
-                permission: Permission::Owner,
-            }],
-        };
-        tokio::fs::write(
-            &manifest_path,
-            serde_json::to_string_pretty(&manifest).unwrap(),
-        )
+    let existing: Option<ProjectManifest> = tokio::fs::read_to_string(&manifest_path)
         .await
-        .ok();
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok());
+
+    let code = existing
+        .as_ref()
+        .and_then(|m| m.invite_code.clone())
+        .filter(|c| !c.trim().is_empty())
+        .or_else(|| invite_code.filter(|c| !c.trim().is_empty()))
+        .unwrap_or_else(generate_invite_code);
+
+    let project = Project {
+        id: format!("proj_{}", uuid::Uuid::new_v4()),
+        name,
+        invite_code: code.clone(),
+        root_path: root_path.clone(),
+        created_at: Utc::now(),
+        owner: owner.clone(),
+    };
+
+    // Persist the manifest with the stable code, preserving existing members.
+    let members = existing
+        .map(|m| m.members)
+        .filter(|v| !v.is_empty())
+        .unwrap_or_else(|| {
+            vec![Member {
+                username: owner,
+                permission: Permission::Owner,
+            }]
+        });
+    let manifest = ProjectManifest {
+        members,
+        invite_code: Some(code.clone()),
+    };
+    if let Some(parent) = manifest_path.parent() {
+        tokio::fs::create_dir_all(parent).await.ok();
     }
+    tokio::fs::write(
+        &manifest_path,
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .await
+    .ok();
 
     *state.project.lock().await = Some(project.clone());
     *state.changelog.lock().await = Some(cl);
@@ -412,6 +440,7 @@ pub async fn join_project(
                 username: current_user,
                 permission: Permission::Owner,
             }],
+            invite_code: Some(invite_code.to_uppercase()),
         };
         tokio::fs::write(
             &manifest_path,

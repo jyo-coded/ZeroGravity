@@ -48,6 +48,7 @@ interface AppState {
   initProject: (name: string, passphrase: string, rootPath: string) => Promise<void>
   joinProjectByCode: (code: string, passphrase: string, rootPath: string) => Promise<void>
   clearProject: () => void
+  setProjectInviteCode: (code: string) => void
 
   fileTree: FileNode[]
   loadFileTree: () => Promise<void>
@@ -342,6 +343,16 @@ export const useAppStore = create<AppState>((set, get) => {
       clearLS(LS_PROJECT)
       clearLS(LS_PROJECT_PASSPHRASE)
       set({ project: null, projectPassphrase: null, fileTree: [], activeFile: null, activeFileContent: '', activeFileIsBinary: false, changelog: [], lastApplyEntryId: null, openTabs: [], closedTabs: [], tabCache: {}, lastDeleteEntryIds: [], teamChat: [], teamUnread: 0, problems: {} })
+    },
+
+    // Adopt the backend's stable invite code (from the project manifest) so the
+    // store, localStorage, and the Settings display all show the same value.
+    setProjectInviteCode: (code: string) => {
+      const p = get().project
+      if (!p || p.invite_code === code) return
+      const updated = { ...p, invite_code: code }
+      saveLS(LS_PROJECT, updated)
+      set({ project: updated })
     },
 
     // ─── File System ──────────────────────────────────────────────────────────

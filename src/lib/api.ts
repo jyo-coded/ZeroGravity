@@ -19,11 +19,14 @@ import type {
 
 // Project
 
-export async function createProject(payload: CreateProjectPayload): Promise<Project> {
+export async function createProject(payload: CreateProjectPayload & { invite_code?: string }): Promise<Project> {
   return invoke('create_project', {
     name: payload.name,
     passphrase: payload.passphrase,
     rootPath: payload.root_path,
+    // Carry the existing code on a reopen so the backend keeps it stable instead
+    // of minting a new one (which would rotate the P2P key and drop every peer).
+    inviteCode: payload.invite_code ?? null,
   })
 }
 

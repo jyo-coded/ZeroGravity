@@ -44,16 +44,24 @@ export function Workspace() {
     ;(async () => {
       try {
         await syncBackendState()
-        await api.createProject({
+        // Pass our stored code so the backend keeps it stable, and use the code
+        // it returns (the manifest's authoritative one) for everything after —
+        // the network key and the code shown in Settings must be the same value.
+        const restored = await api.createProject({
           name: project.name,
           passphrase: projectPassphrase,
           root_path: project.root_path,
+          invite_code: project.invite_code,
         })
+        const inviteCode = restored?.invite_code || project.invite_code
+        if (restored?.invite_code && restored.invite_code !== project.invite_code) {
+          useAppStore.getState().setProjectInviteCode(restored.invite_code)
+        }
         selfAsCollaborator()
         await loadFileTree()
-        if (identity && project.invite_code) {
+        if (identity && inviteCode) {
           try {
-            await api.startNetwork(project.invite_code, projectPassphrase, identity)
+            await api.startNetwork(inviteCode, projectPassphrase, identity)
             listenerCleanups.push(listen('peer_joined', (e: any) => addCollaborator(e.payload)))
             listenerCleanups.push(listen('peer_left', (e: any) => removeCollaborator(e.payload.id)))
             listenerCleanups.push(listen('peer_entry', (e: any) => applyRemoteEntry(e.payload)))

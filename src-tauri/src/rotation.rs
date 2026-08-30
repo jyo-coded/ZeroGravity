@@ -17,7 +17,7 @@
 
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{NaiveDate, Utc};
 use serde_json::json;
@@ -94,6 +94,55 @@ async fn record(usage: &Mutex<HashMap<String, ProviderUsage>>, provider: &str) {
     u.last_used = Some(Utc::now());
 }
 
+/// How the failover should treat an error.
+enum ErrKind {
+    /// The provider is momentarily busy or down (503, overload, timeout). The
+    /// same model usually works a second later, so retry it before moving on.
+    Transient,
+    /// A rate or quota limit. No point hammering the same model; move on.
+    RateLimit,
+    /// The model is wrong or the key is bad (404, auth, invalid model). Retrying
+    /// the same model can never help, so skip straight to the next candidate.
+    Fatal,
+}
+
+fn classify(msg: &str) -> ErrKind {
+    let m = msg.to_lowercase();
+    if m.contains("429") || m.contains("rate limit") || m.contains("quota") {
+        ErrKind::RateLimit
+    } else if m.contains("503")
+        || m.contains("500")
+        || m.contains("502")
+        || m.contains("504")
+        || m.contains("overload")
+        || m.contains("unavailable")
+        || m.contains("high demand")
+        || m.contains("temporarily")
+        || m.contains("timed out")
+        || m.contains("timeout")
+        || m.contains("connection")
+    {
+        ErrKind::Transient
+    } else {
+        ErrKind::Fatal
+    }
+}
+
+/// Retries a transient failure a couple of times with a short backoff before
+/// giving up on this model. A 503 "the model is experiencing high demand" almost
+/// always clears within a second or two, so a single quick retry turns a failed
+/// run into a successful one without the user noticing.
+const TRANSIENT_RETRIES: u32 = 2;
+
+/// Whether `candidate` is already represented in `list`. A different API key for
+/// the same model counts as a DIFFERENT candidate: it is a separate account with
+/// its own quota, and dropping it silently removes a fallback the user set up.
+fn already_present(list: &[ModelConfig], c: &ModelConfig) -> bool {
+    list.iter().any(|x| {
+        x.provider == c.provider && x.model_name == c.model_name && x.api_key == c.api_key
+    })
+}
+
 fn truncate(s: &str, n: usize) -> String {
     if s.len() <= n {
         s.to_string()
@@ -129,10 +178,7 @@ pub async fn invoke_with_failover(
 ) -> Result<(String, ModelConfig), String> {
     let mut candidates: Vec<ModelConfig> = vec![primary];
     for r in rotation {
-        if !candidates
-            .iter()
-            .any(|c| c.provider == r.provider && c.model_name == r.model_name)
-        {
+        if !already_present(&candidates, &r) {
             candidates.push(r);
         }
     }
@@ -165,23 +211,34 @@ pub async fn invoke_with_failover(
         let effective_prompt = with_handoff(&prompt, &last_used, &cand.label);
         record(&usage, &cand.provider).await;
 
-        let result = match &image {
-            Some((b64, mime)) => {
-                client
-                    .invoke_with_image(&cand, &effective_prompt, b64, mime)
-                    .await
-            }
+        // Try this candidate, retrying a transient failure (503 / overload /
+        // timeout) a couple of times with a short backoff before failing over.
+        let mut result = match &image {
+            Some((b64, mime)) => client.invoke_with_image(&cand, &effective_prompt, b64, mime).await,
             None => client.invoke(&cand, &effective_prompt).await,
         };
+        let mut attempt = 0u32;
+        while let Err(e) = &result {
+            if attempt >= TRANSIENT_RETRIES || !matches!(classify(&e.to_string()), ErrKind::Transient) {
+                break;
+            }
+            attempt += 1;
+            log::warn!("{} transient error, retry {}/{}", cand.label, attempt, TRANSIENT_RETRIES);
+            tokio::time::sleep(Duration::from_millis(900 * attempt as u64)).await;
+            result = match &image {
+                Some((b64, mime)) => client.invoke_with_image(&cand, &effective_prompt, b64, mime).await,
+                None => client.invoke(&cand, &effective_prompt).await,
+            };
+        }
 
         match result {
             Ok(output) => return Ok((output, cand)),
             Err(e) => {
                 let msg = e.to_string();
-                let reason = if msg.contains("429") || msg.to_lowercase().contains("rate limit") {
-                    "rate limit reached".to_string()
-                } else {
-                    truncate(&msg, 120)
+                let reason = match classify(&msg) {
+                    ErrKind::RateLimit => "rate limit reached".to_string(),
+                    ErrKind::Transient => "service busy, tried a backup".to_string(),
+                    ErrKind::Fatal => truncate(&msg, 120),
                 };
                 if let Some(to) = next_label {
                     let _ = app.emit(
@@ -221,10 +278,7 @@ pub async fn invoke_with_failover_stream(
 ) -> Result<(String, ModelConfig), String> {
     let mut candidates: Vec<ModelConfig> = vec![primary];
     for r in rotation {
-        if !candidates
-            .iter()
-            .any(|c| c.provider == r.provider && c.model_name == r.model_name)
-        {
+        if !already_present(&candidates, &r) {
             candidates.push(r);
         }
     }
@@ -256,31 +310,49 @@ pub async fn invoke_with_failover_stream(
         let effective_prompt = with_handoff(&prompt, &last_used, &cand.label);
         record(&usage, &cand.provider).await;
 
+        // Retry a transient failure only while nothing has streamed yet — once a
+        // token has reached the UI, re-running would duplicate visible text.
         let mut emitted = false;
-        let result = {
-            let mut tap = |d: &str| {
-                emitted = true;
-                on_chunk(d);
+        let mut attempt = 0u32;
+        let result = loop {
+            let r = {
+                let mut tap = |d: &str| {
+                    emitted = true;
+                    on_chunk(d);
+                };
+                client
+                    .invoke_stream(
+                        &cand,
+                        &effective_prompt,
+                        image.as_ref().map(|(b, _)| b.as_str()),
+                        image.as_ref().map(|(_, m)| m.as_str()),
+                        &mut tap,
+                    )
+                    .await
             };
-            client
-                .invoke_stream(
-                    &cand,
-                    &effective_prompt,
-                    image.as_ref().map(|(b, _)| b.as_str()),
-                    image.as_ref().map(|(_, m)| m.as_str()),
-                    &mut tap,
-                )
-                .await
+            match &r {
+                Err(e)
+                    if !emitted
+                        && attempt < TRANSIENT_RETRIES
+                        && matches!(classify(&e.to_string()), ErrKind::Transient) =>
+                {
+                    attempt += 1;
+                    log::warn!("{} transient error, retry {}/{}", cand.label, attempt, TRANSIENT_RETRIES);
+                    tokio::time::sleep(Duration::from_millis(900 * attempt as u64)).await;
+                    continue;
+                }
+                _ => break r,
+            }
         };
 
         match result {
             Ok(output) => return Ok((output, cand)),
             Err(e) if !emitted => {
                 let msg = e.to_string();
-                let reason = if msg.contains("429") || msg.to_lowercase().contains("rate limit") {
-                    "rate limit reached".to_string()
-                } else {
-                    truncate(&msg, 120)
+                let reason = match classify(&msg) {
+                    ErrKind::RateLimit => "rate limit reached".to_string(),
+                    ErrKind::Transient => "service busy, tried a backup".to_string(),
+                    ErrKind::Fatal => truncate(&msg, 120),
                 };
                 if let Some(to) = next_label {
                     let _ = app.emit(
