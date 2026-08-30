@@ -697,10 +697,19 @@ impl NetworkNode {
                                 break; // Disconnect
                             }
 
-                            // Dedup: if we're already connected to this peer, this is a
-                            // redundant link (lost tie-break race / reconnect). Drop it
-                            // WITHOUT touching the map — leave pid empty so the writer's
-                            // cleanup won't evict the live connection's entry.
+                            // Both ends send a Handshake, so we can receive one for a
+                            // peer THIS connection already registered from that peer's
+                            // Ack. That is this same link completing, not a duplicate —
+                            // ignore it. Dropping it here tore the connection down right
+                            // after it formed, which left the dialing side seeing chat
+                            // work but the peer missing from its roster (so presence and
+                            // cursors never activated).
+                            if pid_r.read().await.as_str() == id {
+                                continue;
+                            }
+                            // A peer already held on a DIFFERENT connection is a genuine
+                            // duplicate link (lost dial tie-break / reconnect): drop it
+                            // WITHOUT touching the map, so the live connection survives.
                             if node_r.connections.read().await.contains_key(&id) {
                                 warn!("Duplicate connection from peer {} — dropping redundant link", id);
                                 break;
