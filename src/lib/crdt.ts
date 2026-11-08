@@ -151,6 +151,8 @@ export async function bindEditor(
 
   const diskContent = model.getValue()
   await ensureInitialState(entry, diskContent)
+  // Unbound while waiting for peers (the tab was switched): that doc is gone.
+  if (docs.get(rel) !== entry || entry.model !== model) return () => {}
 
   // Reconcile the model to the shared truth before wiring incremental sync
   entry.applyingRemote = true
@@ -252,6 +254,16 @@ export function unbind(rel: string) {
   }
   entry.model = undefined
   entry.editor = undefined
+  // Forget the shared doc once nobody is editing it here. Keeping it meant that
+  // a file changed on disk in the meantime (a teammate's save arriving through
+  // workspace sync, a git pull, an accepted AI change) was silently reverted the
+  // next time it was opened: rebinding restored the stale doc over the newer
+  // file and autosave wrote it back. Rebinding now asks live peers for their
+  // state or seeds from the current disk content.
+  entry.timers.forEach(clearTimeout)
+  docs.delete(rel)
+  entry.resolveInit?.() // release a bind still waiting on peers; it sees the doc is gone
+  entry.ydoc.destroy()
 }
 
 // ─── Remote message routing (called from Workspace listener) ────────────────

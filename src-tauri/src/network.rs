@@ -1,257 +1,74 @@
+//! The peer mesh: discovery, encrypted links, and message routing.
+//!
+//! This module moves messages; it does not touch the workspace. File contents
+//! are the sync engine's job (`crate::sync`), which receives its own messages
+//! over these links. Keeping the two apart is what lets the engine be tested on
+//! its own and lets other transports carry the same links later.
+//!
+//! Link lifecycle (any byte stream: a TCP socket today):
+//!   1. Both ends send a sealed `Handshake` carrying the workspace hash and the
+//!      protocol version. Wrong passphrase → the first frame fails to decrypt.
+//!   2. A link is registered under the remote peer id. If one already exists,
+//!      both ends keep the SAME one by a deterministic rule (see `prefer`), so
+//!      simultaneous dials and reconnects can no longer leave each side holding
+//!      a different, half-dead link.
+//!   3. While idle, `Ping` every 15 s; no frame for 45 s means the link is dead
+//!      (a sleeping laptop, a dropped Wi-Fi) and it is torn down, so the peer
+//!      can reconnect instead of being stuck behind a zombie.
+
 use chacha20poly1305::{
     aead::{Aead, KeyInit},
     XChaCha20Poly1305, XNonce,
 };
-use log::{error, info, warn};
+use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::path::PathBuf;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
-use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use tauri::{AppHandle, Emitter, Manager};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use std::time::{Duration, Instant};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
-use tokio::sync::RwLock;
+use tokio::sync::{mpsc, watch, Mutex, RwLock};
 
+use crate::sync::{SyncHandle, SyncMessage};
 use crate::types::{ChangelogEntry, UserIdentity};
 
 const DISCOVERY_PORT: u16 = 47000;
-const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024; // 16 MB max per TCP message
-
-fn safe_project_join(root: &Path, path: &str) -> Option<PathBuf> {
-    if path.trim().is_empty() || Path::new(path).is_absolute() {
-        return None;
-    }
-
-    let mut out = PathBuf::from(root);
-    let mut saw_normal = false;
-    for component in Path::new(path).components() {
-        match component {
-            Component::Normal(part) => {
-                out.push(part);
-                saw_normal = true;
-            }
-            Component::CurDir => {}
-            Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
-        }
-    }
-
-    saw_normal.then_some(out)
-}
-
-/// Caps on a project snapshot. Generous for real source trees, but bounded so a
-/// peer can never make us read an unbounded amount into memory — the ignore
-/// rules already drop node_modules/target, which is what actually blows up.
-const SYNC_MAX_FILE_BYTES: usize = 2 * 1024 * 1024;
-const SYNC_MAX_FILES: usize = 3000;
-const SYNC_MAX_TOTAL_BYTES: usize = 64 * 1024 * 1024;
-
-/// Read the project as (relative path, contents) pairs.
-///
-/// Deliberately reuses `context_scanner::should_ignore`, so a joiner receives
-/// exactly the set of files the scanner would have indexed — no separate ignore
-/// list to drift out of sync. Non-UTF8 files are skipped: the wire format is
-/// JSON strings, and binaries are not what a code project sync is for.
-fn collect_project_files(root: &Path) -> Vec<(String, String)> {
-    let mut files = Vec::new();
-    let mut total = 0usize;
-
-    let walker = walkdir::WalkDir::new(root)
-        .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !crate::context_scanner::should_ignore(e));
-
-    for entry in walker.flatten() {
-        if files.len() >= SYNC_MAX_FILES || total >= SYNC_MAX_TOTAL_BYTES {
-            warn!("Project snapshot hit its size cap; sending a partial tree");
-            break;
-        }
-        if !entry.file_type().is_file() {
-            continue;
-        }
-        if entry.metadata().map(|m| m.len() as usize > SYNC_MAX_FILE_BYTES).unwrap_or(true) {
-            continue;
-        }
-        let Ok(rel) = entry.path().strip_prefix(root) else { continue };
-        let Ok(content) = std::fs::read_to_string(entry.path()) else { continue };
-        total += content.len();
-        files.push((rel.to_string_lossy().replace('\\', "/"), content));
-    }
-    files
-}
-
-/// True when there is nothing here worth keeping — the only state in which it is
-/// safe to accept a peer's snapshot. A folder holding the user's own work must
-/// never be overwritten by a teammate's copy just because they connected.
-fn project_is_empty(root: &Path) -> bool {
-    let walker = walkdir::WalkDir::new(root)
-        .into_iter()
-        .filter_entry(|e| e.depth() == 0 || !crate::context_scanner::should_ignore(e));
-    !walker.flatten().any(|e| e.file_type().is_file())
-}
-
+const MAX_MESSAGE_SIZE: usize = 16 * 1024 * 1024;
+/// Bumped whenever peers on different builds could misread each other. Version
+/// 1 was the event-only sync (FileUpdate/SyncFile); mixing it with the index
+/// sync would let an old peer write files without the new safety checks.
+pub const PROTOCOL_VERSION: u32 = 2;
+#[cfg(not(test))]
+const PING_EVERY: Duration = Duration::from_secs(15);
+#[cfg(not(test))]
+const DEAD_AFTER: Duration = Duration::from_secs(45);
+// Same mechanism, observable within a test run.
 #[cfg(test)]
-mod sync_tests {
-    use super::*;
-    use std::fs;
+const PING_EVERY: Duration = Duration::from_secs(1);
+#[cfg(test)]
+const DEAD_AFTER: Duration = Duration::from_secs(3);
+const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
+/// A peer whose channel stays full this long is not draining: drop the link.
+const SEND_TIMEOUT: Duration = Duration::from_secs(5);
+const REJECT_BACKOFF: Duration = Duration::from_secs(60);
 
-    fn scratch(tag: &str) -> PathBuf {
-        let mut p = std::env::temp_dir();
-        p.push(format!("0g-sync-{}-{}", tag, uuid::Uuid::new_v4()));
-        fs::create_dir_all(&p).unwrap();
-        p
-    }
-    fn write(root: &Path, rel: &str, body: &str) {
-        let f = root.join(rel);
-        fs::create_dir_all(f.parent().unwrap()).unwrap();
-        fs::write(f, body).unwrap();
-    }
-
-    #[test]
-    fn snapshot_carries_source_and_drops_junk() {
-        let root = scratch("collect");
-        write(&root, "src/main.rs", "fn main() {}");
-        write(&root, "src/lib/util.ts", "export const x = 1");
-        write(&root, "node_modules/dep/index.js", "module.exports={}");
-        write(&root, "target/debug/build.log", "noise");
-        write(&root, ".0g/changelog.enc", "secret");
-        write(&root, ".git/HEAD", "ref: refs/heads/main");
-
-        let files = collect_project_files(&root);
-        let paths: Vec<&str> = files.iter().map(|(p, _)| p.as_str()).collect();
-
-        assert!(paths.contains(&"src/main.rs"), "got {paths:?}");
-        assert!(paths.contains(&"src/lib/util.ts"), "got {paths:?}");
-        // Dependencies, build output and the encrypted ledger are never shipped:
-        // the ledger is per-peer, and the rest is regenerable bulk.
-        assert!(!paths.iter().any(|p| p.starts_with("node_modules")), "got {paths:?}");
-        assert!(!paths.iter().any(|p| p.starts_with("target")), "got {paths:?}");
-        assert!(!paths.iter().any(|p| p.starts_with(".0g")), "got {paths:?}");
-        assert!(!paths.iter().any(|p| p.starts_with(".git")), "got {paths:?}");
-        assert_eq!(files.len(), 2);
-        fs::remove_dir_all(&root).ok();
-    }
-
-    #[test]
-    fn paths_survive_the_round_trip() {
-        // What collect produces must be re-joinable on the receiving side —
-        // nested paths included, and always inside the destination root.
-        let root = scratch("roundtrip");
-        write(&root, "a/b/c/deep.ts", "ok");
-        let dest = scratch("roundtrip-dest");
-        for (rel, _) in collect_project_files(&root) {
-            let abs = safe_project_join(&dest, &rel).expect("must rejoin");
-            assert!(abs.starts_with(&dest), "{abs:?} escaped {dest:?}");
-        }
-        fs::remove_dir_all(&root).ok();
-        fs::remove_dir_all(&dest).ok();
-    }
-
-    #[test]
-    fn emptiness_ignores_junk_but_not_source() {
-        let empty = scratch("empty");
-        assert!(project_is_empty(&empty), "fresh folder must read as empty");
-
-        // A folder holding only dependencies still counts as empty — there is no
-        // user work there to protect.
-        write(&empty, "node_modules/x/i.js", "x");
-        assert!(project_is_empty(&empty));
-
-        // One real source file makes it non-empty, which is what stops a peer's
-        // snapshot from landing on top of somebody's own work.
-        write(&empty, "main.py", "print(1)");
-        assert!(!project_is_empty(&empty));
-        fs::remove_dir_all(&empty).ok();
-    }
-
-    #[test]
-    fn oversized_files_are_skipped() {
-        let root = scratch("cap");
-        write(&root, "small.txt", "fine");
-        write(&root, "huge.txt", &"x".repeat(SYNC_MAX_FILE_BYTES + 1));
-        let paths: Vec<String> = collect_project_files(&root).into_iter().map(|(p, _)| p).collect();
-        assert!(paths.contains(&"small.txt".to_string()));
-        assert!(!paths.contains(&"huge.txt".to_string()), "got {paths:?}");
-        fs::remove_dir_all(&root).ok();
-    }
-
-    /// The wire format is a serde-tagged enum. A variant that does not round-trip
-    /// fails silently at runtime — the peer just ignores the frame — so pin it.
-    #[test]
-    fn sync_messages_round_trip_on_the_wire() {
-        let cases = vec![
-            NetworkMessage::SyncRequest,
-            NetworkMessage::SyncFile {
-                path: "src/a/b.rs".into(),
-                content: "fn main() { println!(\"héllo\\n\"); }".into(),
-            },
-            NetworkMessage::SyncDone { count: 42 },
-        ];
-        for msg in cases {
-            let bytes = serde_json::to_vec(&msg).expect("serialise");
-            let back: NetworkMessage = serde_json::from_slice(&bytes).expect("deserialise");
-            match (&msg, &back) {
-                (NetworkMessage::SyncRequest, NetworkMessage::SyncRequest) => {}
-                (
-                    NetworkMessage::SyncFile { path: a, content: b },
-                    NetworkMessage::SyncFile { path: c, content: d },
-                ) => {
-                    assert_eq!(a, c);
-                    assert_eq!(b, d, "unicode and newlines must survive");
-                }
-                (NetworkMessage::SyncDone { count: a }, NetworkMessage::SyncDone { count: b }) => {
-                    assert_eq!(a, b)
-                }
-                _ => panic!("variant changed across the wire: {msg:?} -> {back:?}"),
-            }
-        }
-    }
-
-    #[test]
-    fn traversal_paths_are_refused_on_receive() {
-        let dest = scratch("traversal");
-        for evil in ["../escape.txt", "..\\escape.txt", "/etc/passwd", "a/../../b.txt"] {
-            assert!(
-                safe_project_join(&dest, evil).is_none(),
-                "{evil} should have been rejected"
-            );
-        }
-        fs::remove_dir_all(&dest).ok();
-    }
+/// What the mesh needs from its host application.
+pub trait NetHost: Send + Sync + 'static {
+    fn emit(&self, event: &str, payload: serde_json::Value);
+    /// A teammate's ledger entry (attribution metadata only; content arrives
+    /// through the sync engine).
+    fn ledger_entry(&self, entry: ChangelogEntry);
 }
 
-/// Resolve the open project's root, if one is open.
-async fn project_root(app: &AppHandle) -> Option<PathBuf> {
-    let state = app.state::<crate::commands::AppState>();
-    let proj = state.project.lock().await;
-    proj.as_ref().map(|p| PathBuf::from(&p.root_path))
-}
-
-/// Ask a freshly-connected peer for the project, but only when we have nothing.
-///
-/// Guarded three ways: we must have a project open, its folder must be empty,
-/// and we must not have already pulled from someone else. That last flag is what
-/// stops a three-person team from transferring the tree twice.
-async fn request_sync_if_empty(
-    app: &AppHandle,
-    node: &Arc<NetworkNode>,
-    tx: &mpsc::Sender<NetworkMessage>,
-) {
-    let Some(root) = project_root(app).await else { return };
-    if *node.sync_pulled.read().await {
-        return;
-    }
-    if !project_is_empty(&root) {
-        return;
-    }
-    // Deliberately NOT latched here. Latching on send meant a transfer that died
-    // mid-flight — a dropped link, a peer that quit — could never be retried: the
-    // folder stayed empty and every later handshake was refused by our own guard.
-    // The latch now happens on SyncDone, so a failed pull is always recoverable.
-    // Worst case two peers each send a snapshot; the writes are identical, which
-    // is far cheaper than never syncing at all.
-    info!("Project folder is empty — requesting a snapshot from peer");
-    let _ = tx.send(NetworkMessage::SyncRequest).await;
+/// The workspace id peers must share: SHA-256 of the invite code.
+pub fn workspace_id(invite_code: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(invite_code.as_bytes());
+    format!("{:x}", hasher.finalize())
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -280,87 +97,96 @@ pub enum NetworkMessage {
         username: String,
         avatar_color: String,
         invite_hash: String,
-    },
-    HandshakeAck {
-        id: String,
-        username: String,
-        avatar_color: String,
-    },
-    FileUpdate {
-        entry: ChangelogEntry,
-        new_content: String,
+        /// Absent (0) from builds before protocol 2.
+        #[serde(default)]
+        proto: u32,
+        /// Chosen by the dialing side, increasing over time: identifies this
+        /// link so both ends agree which of two duplicate links to keep.
+        #[serde(default)]
+        link: u64,
+        /// This device's iroh key, so the peer can find it again from any
+        /// network later. Absent when cross-network links are off.
+        #[serde(default)]
+        iroh: Option<String>,
     },
     PeerStatus {
         id: String,
         status: String, // "idle" | "writing" | "reviewing"
         current_file: Option<String>,
     },
-    /// A file (or every file in a folder) was deleted by a peer.
-    FileDelete { entry: ChangelogEntry },
-    /// A file or folder was renamed/moved by a peer.
-    FileRename {
-        entry: ChangelogEntry,
-        from: String,
-        to: String,
-    },
-    /// T1: opaque CRDT relay. `doc` = file path, `kind` = update|awareness|
-    /// request|state|cursor, `data` = base64 payload. The backend never
-    /// interprets it — it just fans it out to the mesh and emits to the webview.
-    Crdt {
-        doc: String,
-        kind: String,
-        data: String,
-    },
-    /// T1: team chat line.
+    /// A teammate's changelog entry: who changed what, with which model. The
+    /// file content itself travels through `Sync`.
+    Ledger { entry: ChangelogEntry },
+    /// Workspace sync protocol (see `crate::sync::protocol`).
+    Sync { msg: SyncMessage },
+    /// Opaque CRDT relay. `doc` = file path, `kind` = update|request|state|cursor,
+    /// `data` = base64 payload. Never interpreted here.
+    Crdt { doc: String, kind: String, data: String },
     Chat {
         username: String,
         color: String,
         text: String,
         ts: String,
     },
-    /// Sent by a peer whose project folder is empty, asking whoever it just
-    /// connected to for the project as it currently stands. Without this, joining
-    /// a team gave you a working encrypted link to an empty directory: files only
-    /// ever moved when somebody *edited* one.
-    SyncRequest,
-    /// One file of a snapshot, in reply to `SyncRequest`. Sent per-file rather
-    /// than as one archive so a large project streams instead of building a
-    /// single frame that would blow the 16 MB message ceiling.
-    SyncFile { path: String, content: String },
-    /// End of a snapshot. `count` is what the sender actually transmitted.
-    SyncDone { count: usize },
+    Ping,
+}
+
+#[derive(Clone)]
+pub struct Conn {
+    pub id: u64,
+    pub tx: mpsc::Sender<NetworkMessage>,
+    /// True if we dialed this link.
+    pub outbound: bool,
+    pub link: u64,
+    /// The peer's iroh key, if it has one.
+    pub iroh_id: Option<String>,
+    shutdown: watch::Sender<bool>,
+}
+
+impl Conn {
+    fn close(&self) {
+        let _ = self.shutdown.send(true);
+    }
 }
 
 pub struct NetworkNode {
     pub peer_id: String,
     pub invite_hash: RwLock<String>,
     pub identity: RwLock<Option<UserIdentity>>,
-    pub connections: RwLock<HashMap<String, mpsc::Sender<NetworkMessage>>>,
+    /// The active link per remote peer id.
+    pub connections: RwLock<HashMap<String, Conn>>,
     pub peer_info: RwLock<HashMap<String, PeerInfo>>,
-    /// T0-8: every TCP frame is XChaCha20-Poly1305 sealed with this cipher,
-    /// keyed by Argon2id(passphrase, salt=H(invite_code)). Peers without the
-    /// passphrase fail frame decryption and are disconnected.
+    /// Every frame is XChaCha20-Poly1305 sealed with this cipher, keyed by
+    /// Argon2id(passphrase, salt = H(invite code)).
     pub frame_cipher: RwLock<Option<XChaCha20Poly1305>>,
-    /// T1: our bound TCP listen port (for manual WAN connect-by-address).
     pub tcp_port: RwLock<u16>,
-    /// Set once a project snapshot has fully landed, so connecting to a second
-    /// teammate does not trigger a redundant transfer. Latched on SyncDone, never
-    /// on send — an interrupted pull must stay retryable.
-    pub sync_pulled: RwLock<bool>,
-    /// Whether this process has already bound its TCP/UDP sockets. `start` is
-    /// called again on every project switch (and twice per mount under React
-    /// StrictMode); rebinding leaked listeners and broke live connections.
+    /// Sockets are bound once per process; `start` runs again on every project
+    /// switch (and twice per mount under React StrictMode).
     pub sockets_bound: RwLock<bool>,
+    host: RwLock<Option<Arc<dyn NetHost>>>,
+    sync: RwLock<Option<SyncHandle>>,
+    next_conn: AtomicU64,
+    dialing: Mutex<HashSet<String>>,
+    rejected: Mutex<HashMap<String, Instant>>,
+    /// Cross-network endpoint (crate::iroh_link), when running.
+    pub iroh: RwLock<Option<iroh::Endpoint>>,
+    /// Peers' iroh keys per workspace, persisted so they can be re-dialed.
+    known: Mutex<KnownPeers>,
+    /// LAN broadcast discovery on/off (tests turn it off to isolate a transport).
+    pub lan_discovery: AtomicBool,
 }
 
-/// Derive the shared frame cipher. Deterministic across peers: the salt is
-/// bound to the invite code, the secret is the project passphrase.
+#[derive(Default)]
+struct KnownPeers {
+    path: Option<PathBuf>,
+    by_workspace: HashMap<String, BTreeSet<String>>,
+}
+
 fn derive_frame_cipher(invite_code: &str, passphrase: &str) -> Option<XChaCha20Poly1305> {
     let mut hasher = Sha256::new();
     hasher.update(b"0g-net-v1:");
     hasher.update(invite_code.as_bytes());
     let salt = hasher.finalize();
-
     let mut key = [0u8; 32];
     argon2::Argon2::default()
         .hash_password_into(passphrase.as_bytes(), &salt, &mut key)
@@ -369,41 +195,87 @@ fn derive_frame_cipher(invite_code: &str, passphrase: &str) -> Option<XChaCha20P
 }
 
 /// Frame layout on the wire: [random 24-byte nonce][ciphertext+tag].
-fn encrypt_frame(cipher: &XChaCha20Poly1305, plain: &[u8]) -> Option<Vec<u8>> {
-    let nonce_bytes: [u8; 24] = rand::random();
-    let ct = cipher.encrypt(XNonce::from_slice(&nonce_bytes), plain).ok()?;
-    let mut out = Vec::with_capacity(24 + ct.len());
-    out.extend_from_slice(&nonce_bytes);
-    out.extend_from_slice(&ct);
-    Some(out)
-}
-
-fn decrypt_frame(cipher: &XChaCha20Poly1305, data: &[u8]) -> Option<Vec<u8>> {
-    if data.len() < 25 {
-        return None;
-    }
-    let (nonce, ct) = data.split_at(24);
-    cipher.decrypt(XNonce::from_slice(nonce), ct).ok()
-}
-
-/// Seal a plaintext frame if a cipher is configured; otherwise pass through
-/// (no cipher only happens if start() ran without a passphrase — legacy path).
 fn seal(cipher: &Option<XChaCha20Poly1305>, plain: &[u8]) -> Vec<u8> {
     match cipher {
-        Some(c) => encrypt_frame(c, plain).unwrap_or_default(),
+        Some(c) => {
+            let nonce: [u8; 24] = rand::random();
+            match c.encrypt(XNonce::from_slice(&nonce), plain) {
+                Ok(ct) => {
+                    let mut out = Vec::with_capacity(24 + ct.len());
+                    out.extend_from_slice(&nonce);
+                    out.extend_from_slice(&ct);
+                    out
+                }
+                Err(_) => Vec::new(),
+            }
+        }
         None => plain.to_vec(),
     }
 }
 
-/// Open a wire frame. When a cipher is set, decryption failure returns None
-/// (caller disconnects). Without a cipher, the frame is treated as plaintext.
 fn open(cipher: &Option<XChaCha20Poly1305>, framed: &[u8]) -> Option<Vec<u8>> {
     match cipher {
-        Some(c) => decrypt_frame(c, framed),
+        Some(c) => {
+            if framed.len() < 25 {
+                return None;
+            }
+            let (nonce, ct) = framed.split_at(24);
+            c.decrypt(XNonce::from_slice(nonce), ct).ok()
+        }
         None => Some(framed.to_vec()),
     }
 }
-use tokio::sync::mpsc;
+
+async fn write_frame<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    cipher: &Option<XChaCha20Poly1305>,
+    msg: &NetworkMessage,
+) -> std::io::Result<()> {
+    let data = serde_json::to_vec(msg).map_err(std::io::Error::other)?;
+    let payload = seal(cipher, &data);
+    w.write_all(&(payload.len() as u32).to_be_bytes()).await?;
+    w.write_all(&payload).await
+}
+
+enum Frame {
+    Msg(NetworkMessage),
+    /// Decrypted but not understood (newer/older message type): skipped.
+    Unknown,
+    BadCrypto,
+}
+
+async fn read_frame<R: AsyncRead + Unpin>(
+    r: &mut R,
+    cipher: &Option<XChaCha20Poly1305>,
+) -> std::io::Result<Frame> {
+    let mut len = [0u8; 4];
+    r.read_exact(&mut len).await?;
+    let len = u32::from_be_bytes(len) as usize;
+    if len > MAX_MESSAGE_SIZE {
+        return Err(std::io::Error::other("oversized frame"));
+    }
+    let mut buf = vec![0u8; len];
+    r.read_exact(&mut buf).await?;
+    let Some(plain) = open(cipher, &buf) else { return Ok(Frame::BadCrypto) };
+    Ok(match serde_json::from_slice(&plain) {
+        Ok(m) => Frame::Msg(m),
+        Err(_) => Frame::Unknown,
+    })
+}
+
+/// Which of two links to the same peer survives. Both ends evaluate this on
+/// the same two links and reach the same answer:
+///   * links dialed by different sides → keep the one dialed by the smaller id;
+///   * both dialed by the same side (a reconnect) → keep the newer one, whose
+///     `link` stamp is larger (the old one is most likely a zombie).
+fn prefer(self_id: &str, peer_id: &str, new: &Conn, existing: &Conn) -> bool {
+    let dialer = |c: &Conn| if c.outbound { self_id } else { peer_id };
+    let (dn, de) = (dialer(new), dialer(existing));
+    if dn != de {
+        return dn < de;
+    }
+    new.link > existing.link
+}
 
 impl Default for NetworkNode {
     fn default() -> Self {
@@ -421,680 +293,548 @@ impl NetworkNode {
             peer_info: RwLock::new(HashMap::new()),
             frame_cipher: RwLock::new(None),
             tcp_port: RwLock::new(0),
-            sync_pulled: RwLock::new(false),
             sockets_bound: RwLock::new(false),
+            host: RwLock::new(None),
+            sync: RwLock::new(None),
+            next_conn: AtomicU64::new(1),
+            dialing: Mutex::new(HashSet::new()),
+            rejected: Mutex::new(HashMap::new()),
+            iroh: RwLock::new(None),
+            known: Mutex::new(KnownPeers::default()),
+            lan_discovery: AtomicBool::new(true),
         }
     }
 
+    /// Load (and from now on persist) the known-peers file.
+    pub async fn set_known_peers_file(&self, path: PathBuf) {
+        let mut k = self.known.lock().await;
+        if let Ok(data) = std::fs::read_to_string(&path) {
+            if let Ok(map) = serde_json::from_str(&data) {
+                k.by_workspace = map;
+            }
+        }
+        k.path = Some(path);
+    }
+
+    async fn remember_iroh(&self, workspace: &str, id: &str) {
+        let mut k = self.known.lock().await;
+        if k.by_workspace.entry(workspace.to_string()).or_default().insert(id.to_string()) {
+            if let Some(p) = k.path.clone() {
+                if let Ok(json) = serde_json::to_string_pretty(&k.by_workspace) {
+                    let _ = std::fs::write(p, json);
+                }
+            }
+        }
+    }
+
+    /// iroh keys of teammates in the current workspace.
+    pub async fn known_iroh_peers(&self) -> Vec<String> {
+        let ws = self.invite_hash.read().await.clone();
+        let own = self.iroh.read().await.as_ref().map(|e| e.id().to_string());
+        self.known
+            .lock()
+            .await
+            .by_workspace
+            .get(&ws)
+            .map(|s| s.iter().filter(|id| Some(*id) != own.as_ref()).cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub async fn has_iroh_link(&self, id: &str) -> bool {
+        self.connections.read().await.values().any(|c| c.iroh_id.as_deref() == Some(id))
+    }
+
+    async fn emit(&self, event: &str, payload: serde_json::Value) {
+        if let Some(h) = self.host.read().await.as_ref() {
+            h.emit(event, payload);
+        }
+    }
+
+    /// Join (or switch to) a workspace and make sure the sockets are up.
     pub async fn start(
         node: Arc<NetworkNode>,
-        app: AppHandle,
+        host: Arc<dyn NetHost>,
         invite_code: &str,
         passphrase: &str,
         identity: UserIdentity,
     ) -> anyhow::Result<()> {
-        let mut hasher = Sha256::new();
-        hasher.update(invite_code.as_bytes());
-        let hash = format!("{:x}", hasher.finalize());
+        let hash = workspace_id(invite_code);
+        *node.host.write().await = Some(host);
 
-        // Session identity is always refreshed — rejoining under a different code
-        // must re-key the mesh even though the listeners below are reused.
-        *node.invite_hash.write().await = hash.clone();
-        *node.identity.write().await = Some(identity.clone());
-        // T0-8: derive the shared frame cipher for this project session
+        // A different workspace: every existing link belongs to the old one.
+        // Leaving them up would route the old team's traffic into the new
+        // project (links keep the key they were opened with).
+        let previous = node.invite_hash.read().await.clone();
+        if !previous.is_empty() && previous != hash {
+            node.disconnect_all().await;
+        }
+        *node.invite_hash.write().await = hash;
+        *node.identity.write().await = Some(identity);
         *node.frame_cipher.write().await = derive_frame_cipher(invite_code, passphrase);
 
-        // Bind the sockets exactly once per process. Without this guard every
-        // repeat call bound another TCP listener and raced for UDP 47000 — React
-        // StrictMode alone drove it to twenty starts and sixteen live listeners,
-        // and the churn tore down connections mid-transfer. The rebind also
-        // produced the "Could not bind UDP discovery port" error that looked like
-        // a port conflict with another app but was this function fighting itself.
         {
-            let mut started = node.sockets_bound.write().await;
-            if *started {
+            let mut bound = node.sockets_bound.write().await;
+            if *bound {
                 info!("P2P network already running — refreshed session keys only");
                 return Ok(());
             }
-            *started = true;
+            *bound = true;
         }
 
-        // Bind TCP Listener
         let listener = TcpListener::bind("0.0.0.0:0").await?;
         let tcp_port = listener.local_addr()?.port();
         *node.tcp_port.write().await = tcp_port;
+        info!("P2P network started. TCP bound to {}", tcp_port);
 
-        info!("P2P Network started. TCP bound to {}", tcp_port);
-
-        // Spawn TCP Listener task
-        let node_tcp = node.clone();
-        let app_tcp = app.clone();
+        let n = node.clone();
         tokio::spawn(async move {
             loop {
                 if let Ok((stream, addr)) = listener.accept().await {
-                    info!("Incoming connection from {}", addr);
-                    Self::handle_new_connection(node_tcp.clone(), app_tcp.clone(), stream, true)
-                        .await;
+                    let _ = stream.set_nodelay(true);
+                    let (r, w) = stream.into_split();
+                    NetworkNode::handle_link(n.clone(), r, w, false, addr.to_string());
                 }
             }
         });
 
-        // Bind UDP for broadcasting discovery
-        let udp_socket = UdpSocket::bind("0.0.0.0:0").await?;
-        udp_socket.set_broadcast(true)?;
-        let broadcast_addr: SocketAddr = SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::new(255, 255, 255, 255),
-            DISCOVERY_PORT,
-        ));
-
-        let node_udp_tx = node.clone();
+        if !node.lan_discovery.load(Ordering::SeqCst) {
+            return Ok(());
+        }
+        // Discovery broadcast (LAN only — see docs/SYNC.md for its limits).
+        let udp = UdpSocket::bind("0.0.0.0:0").await?;
+        udp.set_broadcast(true)?;
+        let bcast = SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::new(255, 255, 255, 255), DISCOVERY_PORT));
+        let n = node.clone();
         tokio::spawn(async move {
             loop {
-                let hash = node_udp_tx.invite_hash.read().await.clone();
-                if hash.is_empty() {
-                    tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
-                    continue;
+                let hash = n.invite_hash.read().await.clone();
+                if !hash.is_empty() {
+                    let username = n
+                        .identity
+                        .read()
+                        .await
+                        .as_ref()
+                        .map(|i| i.username.clone())
+                        .unwrap_or_else(|| "Unknown".into());
+                    let packet = DiscoveryPacket { invite_hash: hash, tcp_port, username, id: n.peer_id.clone() };
+                    if let Ok(data) = serde_json::to_vec(&packet) {
+                        let _ = udp.send_to(&data, &bcast).await;
+                    }
                 }
-
-                let id = node_udp_tx.peer_id.clone();
-                let ident_guard = node_udp_tx.identity.read().await;
-                let username = ident_guard
-                    .as_ref()
-                    .map(|i| i.username.clone())
-                    .unwrap_or_else(|| "Unknown".into());
-                drop(ident_guard);
-
-                let packet = DiscoveryPacket {
-                    invite_hash: hash,
-                    tcp_port,
-                    username,
-                    id,
-                };
-
-                if let Ok(data) = serde_json::to_vec(&packet) {
-                    let _ = udp_socket.send_to(&data, &broadcast_addr).await;
-                }
-
-                tokio::time::sleep(tokio::time::Duration::from_secs(2)).await;
+                tokio::time::sleep(Duration::from_secs(2)).await;
             }
         });
 
-        // Bind UDP listener for incoming discovery
-        let udp_listen = UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(
-            Ipv4Addr::new(0, 0, 0, 0),
-            DISCOVERY_PORT,
-        )))
-        .await;
-        if let Ok(udp_listen) = udp_listen {
-            let node_udp_rx = node.clone();
-            let app_udp = app.clone();
-            tokio::spawn(async move {
-                let mut buf = [0u8; 1024];
-                loop {
-                    if let Ok((len, addr)) = udp_listen.recv_from(&mut buf).await {
-                        if let Ok(packet) = serde_json::from_slice::<DiscoveryPacket>(&buf[..len]) {
-                            let curr_hash = node_udp_rx.invite_hash.read().await.clone();
-                            // Deterministic tie-break: both peers see each other's
-                            // broadcasts, but only the one with the smaller peer_id
-                            // dials — the other waits to accept. Without this, both
-                            // dial simultaneously (the connections map is still empty
-                            // mid-handshake) and we end up with two TCP links, duplicate
-                            // messages, and zombie reader/writer tasks for one peer.
-                            let should_dial = node_udp_rx.peer_id.as_str() < packet.id.as_str();
-                            if packet.invite_hash == curr_hash && should_dial {
-                                let is_known = node_udp_rx
-                                    .connections
-                                    .read()
-                                    .await
-                                    .contains_key(&packet.id);
-                                if !is_known {
-                                    // Harden: a malformed address must skip this peer,
-                                    // not panic (and kill) the whole discovery task.
-                                    let tcp_addr: SocketAddr =
-                                        match format!("{}:{}", addr.ip(), packet.tcp_port).parse() {
-                                            Ok(a) => a,
-                                            Err(e) => {
-                                                warn!(
-                                                    "Ignoring peer with unparseable address {}:{} — {}",
-                                                    addr.ip(),
-                                                    packet.tcp_port,
-                                                    e
-                                                );
-                                                continue;
-                                            }
-                                        };
-                                    info!(
-                                        "Discovered matching peer {} at {} — dialing",
-                                        packet.username, addr
-                                    );
-                                    if let Ok(stream) = TcpStream::connect(tcp_addr).await {
-                                        Self::handle_new_connection(
-                                            node_udp_rx.clone(),
-                                            app_udp.clone(),
-                                            stream,
-                                            false,
-                                        )
-                                        .await;
-                                    }
-                                }
+        match UdpSocket::bind(SocketAddr::V4(SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, DISCOVERY_PORT))).await {
+            Ok(listen) => {
+                let n = node.clone();
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        let Ok((len, addr)) = listen.recv_from(&mut buf).await else { continue };
+                        let Ok(p) = serde_json::from_slice::<DiscoveryPacket>(&buf[..len]) else { continue };
+                        if p.id == n.peer_id || p.invite_hash != *n.invite_hash.read().await {
+                            continue;
+                        }
+                        let ip = addr.ip().to_string();
+                        // Both sides dial; `prefer` keeps exactly one link. The old
+                        // "only the smaller id dials" rule deadlocked whenever only
+                        // the larger id could hear the other's broadcast.
+                        if n.connections.read().await.contains_key(&p.id) {
+                            continue;
+                        }
+                        {
+                            let r = n.rejected.lock().await;
+                            let recent = |k: &str| r.get(k).is_some_and(|t| t.elapsed() < REJECT_BACKOFF);
+                            if recent(&p.id) || recent(&ip) {
+                                continue;
                             }
                         }
+                        if !n.dialing.lock().await.insert(p.id.clone()) {
+                            continue;
+                        }
+                        let target = SocketAddr::new(addr.ip(), p.tcp_port);
+                        let n2 = n.clone();
+                        tokio::spawn(async move {
+                            if let Ok(Ok(stream)) = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(target)).await {
+                                let _ = stream.set_nodelay(true);
+                                let (r, w) = stream.into_split();
+                                NetworkNode::handle_link(n2.clone(), r, w, true, target.to_string());
+                            }
+                            // Allow a retry later (registration, or the next broadcast).
+                            tokio::time::sleep(Duration::from_secs(3)).await;
+                            n2.dialing.lock().await.remove(&p.id);
+                        });
                     }
-                }
-            });
-        } else {
-            error!("Could not bind UDP discovery port {}", DISCOVERY_PORT);
+                });
+            }
+            Err(e) => {
+                // Another 0G instance on this machine holds the port. Inbound
+                // links and manual connect still work; tell the user why
+                // automatic discovery won't.
+                warn!("Could not bind UDP discovery port {}: {}", DISCOVERY_PORT, e);
+                node.emit(
+                    "peer_rejected",
+                    serde_json::json!({ "reason": format!(
+                        "LAN discovery unavailable (UDP {DISCOVERY_PORT} in use). Connect manually from the Team panel."
+                    ) }),
+                )
+                .await;
+            }
         }
-
         Ok(())
     }
 
-    async fn handle_new_connection(
-        node: Arc<NetworkNode>,
-        app: AppHandle,
-        mut stream: TcpStream,
-        _is_incoming: bool,
-    ) {
-        let (tx, mut rx) = mpsc::channel::<NetworkMessage>(100);
+    /// Dial a peer by address (manual connect across subnets or networks).
+    pub async fn connect_to(node: Arc<NetworkNode>, addr: &str) -> anyhow::Result<()> {
+        let stream = tokio::time::timeout(DIAL_TIMEOUT, TcpStream::connect(addr))
+            .await
+            .map_err(|_| anyhow::anyhow!("timed out after {}s (unreachable, or blocked by a firewall)", DIAL_TIMEOUT.as_secs()))??;
+        let _ = stream.set_nodelay(true);
+        let (r, w) = stream.into_split();
+        NetworkNode::handle_link(node, r, w, true, addr.to_string());
+        Ok(())
+    }
 
-        let ident_guard = node.identity.read().await;
-        let self_ident = ident_guard.clone().unwrap_or(UserIdentity {
-            username: "Guest".into(),
-            avatar_color: "#eee".into(),
-        });
-        drop(ident_guard);
-
-        let self_hash = node.invite_hash.read().await.clone();
-        // T0-8: snapshot the shared cipher for this connection's tasks
-        let cipher = node.frame_cipher.read().await.clone();
-
-        let hs = NetworkMessage::Handshake {
-            id: node.peer_id.clone(),
-            username: self_ident.username.clone(),
-            avatar_color: self_ident.avatar_color.clone(),
-            invite_hash: self_hash.clone(),
-        };
-
-        // Send handshake immediately (sealed if a cipher is configured)
-        if let Ok(data) = serde_json::to_vec(&hs) {
-            let payload = seal(&cipher, &data);
-            let len = (payload.len() as u32).to_be_bytes();
-            let _ = stream.write_all(&len).await;
-            let _ = stream.write_all(&payload).await;
-        }
-
-        let (mut read_half, mut write_half) = stream.into_split();
-        let peer_id_slot = Arc::new(RwLock::new(String::new()));
-
-        // Writer task
-        let pid_w = peer_id_slot.clone();
-        let node_w = node.clone();
-        let app_w = app.clone();
-        let cipher_w = cipher.clone();
+    /// Run one link over any byte stream until it dies.
+    pub fn handle_link<R, W>(node: Arc<NetworkNode>, mut read: R, mut write: W, outbound: bool, label: String)
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+        W: AsyncWrite + Unpin + Send + 'static,
+    {
         tokio::spawn(async move {
-            while let Some(msg) = rx.recv().await {
-                if let Ok(data) = serde_json::to_vec(&msg) {
-                    let payload = seal(&cipher_w, &data);
-                    let len = (payload.len() as u32).to_be_bytes();
-                    if write_half.write_all(&len).await.is_err() {
-                        break;
-                    }
-                    if write_half.write_all(&payload).await.is_err() {
-                        break;
+            let conn_id = node.next_conn.fetch_add(1, Ordering::SeqCst);
+            let cipher = node.frame_cipher.read().await.clone();
+            let workspace = node.invite_hash.read().await.clone();
+            let ident = node.identity.read().await.clone().unwrap_or(UserIdentity {
+                username: "Guest".into(),
+                avatar_color: "#eee".into(),
+            });
+            let link = if outbound {
+                chrono::Utc::now().timestamp_nanos_opt().unwrap_or(1).max(1) as u64
+            } else {
+                0
+            };
+            let my_iroh = node.iroh.read().await.as_ref().map(|e| e.id().to_string());
+            let hs = NetworkMessage::Handshake {
+                id: node.peer_id.clone(),
+                username: ident.username.clone(),
+                avatar_color: ident.avatar_color.clone(),
+                invite_hash: workspace.clone(),
+                proto: PROTOCOL_VERSION,
+                link,
+                iroh: my_iroh,
+            };
+            if write_frame(&mut write, &cipher, &hs).await.is_err() {
+                return;
+            }
+
+            let (tx, mut rx) = mpsc::channel::<NetworkMessage>(256);
+            let (shutdown, mut stop_w) = watch::channel(false);
+            let mut stop_r = shutdown.subscribe();
+
+            // Writer: drains the queue, pings when idle.
+            let cipher_w = cipher.clone();
+            let writer = tokio::spawn(async move {
+                loop {
+                    tokio::select! {
+                        _ = stop_w.changed() => break,
+                        next = tokio::time::timeout(PING_EVERY, rx.recv()) => {
+                            let msg = match next {
+                                Ok(Some(m)) => m,
+                                Ok(None) => break,
+                                Err(_) => NetworkMessage::Ping,
+                            };
+                            if write_frame(&mut write, &cipher_w, &msg).await.is_err() {
+                                break;
+                            }
+                        }
                     }
                 }
-            }
+                let _ = write.shutdown().await;
+            });
 
-            // Clean up on disconnect
-            let pid = pid_w.read().await.clone();
-            if !pid.is_empty() {
-                node_w.connections.write().await.remove(&pid);
-                node_w.peer_info.write().await.remove(&pid);
-                let _ = app_w.emit("peer_left", serde_json::json!({ "id": pid }));
-            }
-        });
-
-        // Reader task
-        let pid_r = peer_id_slot.clone();
-        let node_r = node.clone();
-        let app_r = app.clone();
-        let cipher_r = cipher.clone();
-        tokio::spawn(async move {
+            // Reader: the link's state machine.
+            let mut peer: Option<String> = None;
+            let mut first = true;
             loop {
-                let mut len_buf = [0u8; 4];
-                if read_half.read_exact(&mut len_buf).await.is_err() {
-                    break;
-                }
-                let len = u32::from_be_bytes(len_buf) as usize;
-                if len > MAX_MESSAGE_SIZE {
-                    warn!("Peer sent oversized message ({} bytes), disconnecting", len);
-                    break;
-                }
-
-                let mut framed = vec![0u8; len];
-                if read_half.read_exact(&mut framed).await.is_err() {
-                    break;
-                }
-                // T0-8: unseal — a peer with the wrong passphrase fails here
-                let pbuf = match open(&cipher_r, &framed) {
-                    Some(p) => p,
-                    None => {
-                        warn!("Frame decryption failed — wrong passphrase or tampered data; disconnecting");
+                let frame = tokio::select! {
+                    _ = stop_r.changed() => break,
+                    f = tokio::time::timeout(DEAD_AFTER, read_frame(&mut read, &cipher)) => f,
+                };
+                let msg = match frame {
+                    Err(_) => {
+                        info!("Link {label} silent for {}s — closing", DEAD_AFTER.as_secs());
                         break;
                     }
+                    Ok(Err(_)) => break,
+                    Ok(Ok(Frame::BadCrypto)) => {
+                        if first {
+                            // Keyed by IP: an inbound redial arrives from a new port each time.
+                            let ip = label.rsplit_once(':').map(|(ip, _)| ip).unwrap_or(&label);
+                            node.reject(ip, "Could not decrypt this peer: the passphrase differs, or it belongs to another workspace.").await;
+                        }
+                        break;
+                    }
+                    Ok(Ok(Frame::Unknown)) => continue,
+                    Ok(Ok(Frame::Msg(m))) => m,
                 };
+                first = false;
 
-                if let Ok(msg) = serde_json::from_slice::<NetworkMessage>(&pbuf) {
-                    match msg {
-                        NetworkMessage::Handshake {
-                            id,
+                match msg {
+                    NetworkMessage::Handshake { id, username, avatar_color, invite_hash, proto, link: their_link, iroh: their_iroh } => {
+                        if peer.is_some() {
+                            continue;
+                        }
+                        if invite_hash != workspace || invite_hash != *node.invite_hash.read().await {
+                            node.reject(&id, "Peer is in a different workspace.").await;
+                            break;
+                        }
+                        if proto != PROTOCOL_VERSION {
+                            node.reject(
+                                &id,
+                                &format!("{username} runs an incompatible 0G build (protocol {proto}, this build {PROTOCOL_VERSION}). Both of you need the same version."),
+                            )
+                            .await;
+                            break;
+                        }
+                        if id == node.peer_id {
+                            break; // our own broadcast looped back
+                        }
+                        let conn = Conn {
+                            id: conn_id,
+                            tx: tx.clone(),
+                            outbound,
+                            link: if outbound { link } else { their_link },
+                            iroh_id: their_iroh.clone(),
+                            shutdown: shutdown.clone(),
+                        };
+                        let info = PeerInfo {
+                            id: id.clone(),
                             username,
                             avatar_color,
-                            invite_hash,
-                        } => {
-                            if invite_hash != node_r.invite_hash.read().await.as_str() {
-                                warn!("Handshake failed: mismatched invite hash");
-                                break; // Disconnect
-                            }
-
-                            // Both ends send a Handshake, so we can receive one for a
-                            // peer THIS connection already registered from that peer's
-                            // Ack. That is this same link completing, not a duplicate —
-                            // ignore it. Dropping it here tore the connection down right
-                            // after it formed, which left the dialing side seeing chat
-                            // work but the peer missing from its roster (so presence and
-                            // cursors never activated).
-                            if pid_r.read().await.as_str() == id {
-                                continue;
-                            }
-                            // A peer already held on a DIFFERENT connection is a genuine
-                            // duplicate link (lost dial tie-break / reconnect): drop it
-                            // WITHOUT touching the map, so the live connection survives.
-                            if node_r.connections.read().await.contains_key(&id) {
-                                warn!("Duplicate connection from peer {} — dropping redundant link", id);
-                                break;
-                            }
-
-                            *pid_r.write().await = id.clone();
-                            node_r
-                                .connections
-                                .write()
-                                .await
-                                .insert(id.clone(), tx.clone());
-
-                            let info = PeerInfo {
-                                id: id.clone(),
-                                username: username.clone(),
-                                avatar_color: avatar_color.clone(),
-                                status: "idle".into(),
-                                is_self: false,
-                            };
-                            node_r
-                                .peer_info
-                                .write()
-                                .await
-                                .insert(id.clone(), info.clone());
-
-                            // Send Ack
-                            let ack = NetworkMessage::HandshakeAck {
-                                id: node_r.peer_id.clone(),
-                                username: self_ident.username.clone(),
-                                avatar_color: self_ident.avatar_color.clone(),
-                            };
-                            let _ = tx.send(ack).await;
-
-                            // Emit peer joined
-                            let _ = app_r.emit("peer_joined", info);
-
-                            // If our project folder is empty, this peer is the
-                            // first one who can tell us what the project is.
-                            request_sync_if_empty(&app_r, &node_r, &tx).await;
+                            status: "idle".into(),
+                            is_self: false,
+                        };
+                        if !node.register(id.clone(), conn, info).await {
+                            break; // the other link to this peer was preferred
                         }
-                        NetworkMessage::HandshakeAck {
-                            id,
-                            username,
-                            avatar_color,
-                        } => {
-                            // Both ends send Handshake on connect, so each end also
-                            // receives an Ack for a peer it already registered from
-                            // that very handshake. That is this link completing, not
-                            // a second one. Treating it as a duplicate tore down
-                            // every session the instant it formed — the peer appeared
-                            // and vanished on a two-second loop as discovery
-                            // re-dialled, which is the flicker this guard caused.
-                            if pid_r.read().await.as_str() == id {
-                                continue;
-                            }
-
-                            // A genuinely redundant link: we already hold this peer
-                            // via a different connection (lost dial tie-break, or a
-                            // reconnect). Drop it, leaving pid empty so the writer's
-                            // cleanup is a no-op and the live link is untouched.
-                            if node_r.connections.read().await.contains_key(&id) {
-                                warn!("Duplicate ack from peer {} — dropping redundant link", id);
-                                break;
-                            }
-
-                            *pid_r.write().await = id.clone();
-                            node_r
-                                .connections
-                                .write()
-                                .await
-                                .insert(id.clone(), tx.clone());
-
-                            let info = PeerInfo {
-                                id: id.clone(),
-                                username: username.clone(),
-                                avatar_color: avatar_color.clone(),
-                                status: "idle".into(),
-                                is_self: false,
-                            };
-                            node_r
-                                .peer_info
-                                .write()
-                                .await
-                                .insert(id.clone(), info.clone());
-
-                            // Emit peer joined
-                            let _ = app_r.emit("peer_joined", info);
-
-                            // If our project folder is empty, this peer is the
-                            // first one who can tell us what the project is.
-                            request_sync_if_empty(&app_r, &node_r, &tx).await;
+                        if let Some(key) = their_iroh.as_deref().filter(|k| k.len() <= 128) {
+                            node.remember_iroh(&workspace, key).await;
                         }
-                        NetworkMessage::PeerStatus {
-                            id,
-                            status,
-                            current_file,
-                        } => {
-                            // Update local peer_info and notify frontend
-                            let mut peer_lock = node_r.peer_info.write().await;
-                            if let Some(info) = peer_lock.get_mut(&id) {
-                                info.status = status.clone();
-                            }
-                            drop(peer_lock);
-                            let _ = app_r.emit(
-                                "peer_status",
-                                serde_json::json!({
-                                    "id": id,
-                                    "status": status,
-                                    "current_file": current_file,
-                                }),
-                            );
-                        }
-                        NetworkMessage::FileUpdate { entry, new_content } => {
-                            // Enforce FCFS via state.changelog lock natively if project available
-                            let state = app_r.state::<crate::commands::AppState>();
-
-                            let mut root_path = None;
-                            if let Some(proj) = state.project.lock().await.as_ref() {
-                                root_path = Some(
-                                    tokio::fs::canonicalize(&proj.root_path)
-                                        .await
-                                        .unwrap_or_else(|_| PathBuf::from(&proj.root_path)),
-                                );
-                            }
-
-                            if let Some(root) = root_path {
-                                let mut cl_lock = state.changelog.lock().await;
-                                if let Some(ref mut changelog) = *cl_lock {
-                                    match state
-                                        .orchestrator
-                                        .apply_remote_update(
-                                            entry.clone(),
-                                            new_content,
-                                            changelog,
-                                            root,
-                                        )
-                                        .await
-                                    {
-                                        Ok(crate::orchestrator::RemoteOutcome::Applied(processed)) => {
-                                            let _ = app_r.emit("peer_entry", processed);
-                                        }
-                                        // Diverged: park the conflict so it survives a
-                                        // panel reload, then surface it. Nothing was
-                                        // written — the resolver decides what lands.
-                                        Ok(crate::orchestrator::RemoteOutcome::Conflict(info)) => {
-                                            drop(cl_lock);
-                                            state
-                                                .pending_conflicts
-                                                .lock()
-                                                .await
-                                                .retain(|c| c.file != info.file);
-                                            state
-                                                .pending_conflicts
-                                                .lock()
-                                                .await
-                                                .push(info.clone());
-                                            let _ = app_r.emit("conflict://detected", info);
-                                        }
-                                        Err(e) => {
-                                            log::error!("apply_remote_update failed: {e}");
-                                            let _ = app_r.emit("peer_entry", entry);
-                                        }
-                                    }
-                                } else {
-                                    // Fallback if changelog missing
-                                    let _ = app_r.emit("peer_entry", entry);
-                                }
-                            } else {
-                                let _ = app_r.emit("peer_entry", entry);
-                            }
-                        }
-                        NetworkMessage::FileDelete { entry } => {
-                            let state = app_r.state::<crate::commands::AppState>();
-                            let root = state
-                                .project
-                                .lock()
-                                .await
-                                .as_ref()
-                                .map(|p| PathBuf::from(&p.root_path));
-                            if let Some(root) = root {
-                                if let Some(abs) = safe_project_join(&root, &entry.file) {
-                                    let _ = tokio::fs::remove_file(&abs).await;
-                                    let mut cl_lock = state.changelog.lock().await;
-                                    if let Some(ref mut changelog) = *cl_lock {
-                                        let _ = changelog.append(entry.clone()).await;
-                                    }
-                                } else {
-                                    warn!("Rejected remote delete outside project: {}", entry.file);
-                                }
-                            }
-                            let _ = app_r.emit("peer_entry", entry);
-                        }
-                        NetworkMessage::FileRename { entry, from, to } => {
-                            let state = app_r.state::<crate::commands::AppState>();
-                            let root = state
-                                .project
-                                .lock()
-                                .await
-                                .as_ref()
-                                .map(|p| PathBuf::from(&p.root_path));
-                            if let Some(root) = root {
-                                if let (Some(src), Some(dst)) = (
-                                    safe_project_join(&root, &from),
-                                    safe_project_join(&root, &to),
-                                ) {
-                                    if let Some(parent) = dst.parent() {
-                                        tokio::fs::create_dir_all(parent).await.ok();
-                                    }
-                                    let _ = tokio::fs::rename(&src, &dst).await;
-                                    let mut cl_lock = state.changelog.lock().await;
-                                    if let Some(ref mut changelog) = *cl_lock {
-                                        let _ = changelog.append(entry.clone()).await;
-                                    }
-                                } else {
-                                    warn!("Rejected remote rename outside project: {} -> {}", from, to);
-                                }
-                            }
-                            let _ = app_r.emit("peer_entry", entry);
-                        }
-                        NetworkMessage::SyncRequest => {
-                            // A teammate joined with an empty folder. Stream them the
-                            // project on a separate task so a big tree does not stall
-                            // this connection's reader loop.
-                            let app_s = app_r.clone();
-                            let tx_s = tx.clone();
-                            tokio::spawn(async move {
-                                let Some(root) = project_root(&app_s).await else { return };
-                                let files = tokio::task::spawn_blocking(move || {
-                                    collect_project_files(&root)
-                                })
-                                .await
-                                .unwrap_or_default();
-
-                                let count = files.len();
-                                info!("Sending project snapshot to peer: {} file(s)", count);
-                                for (path, content) in files {
-                                    if tx_s
-                                        .send(NetworkMessage::SyncFile { path, content })
-                                        .await
-                                        .is_err()
-                                    {
-                                        return; // peer went away mid-transfer
-                                    }
-                                }
-                                let _ = tx_s.send(NetworkMessage::SyncDone { count }).await;
-                            });
-                        }
-                        NetworkMessage::SyncFile { path, content } => {
-                            // Same path validation as every other remote write: a
-                            // peer must never be able to place a file outside the
-                            // project root.
-                            if let Some(root) = project_root(&app_r).await {
-                                match safe_project_join(&root, &path) {
-                                    Some(abs) => {
-                                        if let Some(parent) = abs.parent() {
-                                            tokio::fs::create_dir_all(parent).await.ok();
-                                        }
-                                        if let Err(e) =
-                                            tokio::fs::write(&abs, content.as_bytes()).await
-                                        {
-                                            warn!("Could not write synced file {}: {}", path, e);
-                                        }
-                                    }
-                                    None => warn!("Rejected synced file outside project: {}", path),
-                                }
-                            }
-                        }
-                        NetworkMessage::SyncDone { count } => {
-                            // Latch only now that the snapshot actually landed, so
-                            // an interrupted transfer can be retried on reconnect.
-                            *node_r.sync_pulled.write().await = true;
-                            info!("Project snapshot received: {} file(s)", count);
-                            let _ = app_r.emit(
-                                "project://synced",
-                                serde_json::json!({ "count": count }),
-                            );
-                        }
-                        NetworkMessage::Crdt { doc, kind, data } => {
-                            // Pure relay — hand the payload to the webview with sender id
-                            let from = pid_r.read().await.clone();
-                            let _ = app_r.emit(
-                                "crdt_message",
-                                serde_json::json!({
-                                    "doc": doc, "kind": kind, "data": data, "from": from,
-                                }),
-                            );
-                        }
-                        NetworkMessage::Chat {
-                            username,
-                            color,
-                            text,
-                            ts,
-                        } => {
-                            let from = pid_r.read().await.clone();
-                            let _ = app_r.emit(
-                                "chat_message",
-                                serde_json::json!({
-                                    "username": username, "color": color,
-                                    "text": text, "ts": ts, "from": from,
-                                }),
-                            );
+                        peer = Some(id);
+                    }
+                    // Nothing else is accepted before the handshake.
+                    _ if peer.is_none() => {}
+                    NetworkMessage::Sync { msg } => {
+                        if let Some(s) = node.sync.read().await.as_ref() {
+                            s.message(conn_id, msg);
                         }
                     }
+                    NetworkMessage::Ledger { entry } => {
+                        if let Some(h) = node.host.read().await.as_ref() {
+                            h.ledger_entry(entry);
+                        }
+                    }
+                    NetworkMessage::PeerStatus { id, status, current_file } => {
+                        if let Some(p) = node.peer_info.write().await.get_mut(&id) {
+                            p.status = status.clone();
+                        }
+                        node.emit(
+                            "peer_status",
+                            serde_json::json!({ "id": id, "status": status, "current_file": current_file }),
+                        )
+                        .await;
+                    }
+                    NetworkMessage::Crdt { doc, kind, data } => {
+                        node.emit(
+                            "crdt_message",
+                            serde_json::json!({ "doc": doc, "kind": kind, "data": data, "from": peer }),
+                        )
+                        .await;
+                    }
+                    NetworkMessage::Chat { username, color, text, ts } => {
+                        node.emit(
+                            "chat_message",
+                            serde_json::json!({ "username": username, "color": color, "text": text, "ts": ts, "from": peer }),
+                        )
+                        .await;
+                    }
+                    NetworkMessage::Ping => {}
                 }
             }
 
-            // Clean up
-            let pid = pid_r.read().await.clone();
-            if !pid.is_empty() {
-                node_r.connections.write().await.remove(&pid);
-                node_r.peer_info.write().await.remove(&pid);
-                let _ = app_r.emit("peer_left", serde_json::json!({ "id": pid }));
+            let _ = shutdown.send(true);
+            let _ = writer.await;
+            if let Some(id) = peer {
+                node.unregister(&id, conn_id).await;
             }
         });
     }
 
-    pub async fn broadcast_update(&self, entry: ChangelogEntry, new_content: String) {
-        let msg = NetworkMessage::FileUpdate { entry, new_content };
-        let conns = self.connections.read().await;
-        for (_, tx) in conns.iter() {
-            let _ = tx.send(msg.clone()).await;
+    /// Record a refusal (shown to the user) and back off re-dialing that peer.
+    async fn reject(&self, who: &str, reason: &str) {
+        let mut r = self.rejected.lock().await;
+        let fresh = r.get(who).map_or(true, |t| t.elapsed() >= REJECT_BACKOFF);
+        r.insert(who.to_string(), Instant::now());
+        drop(r);
+        warn!("Rejected link {who}: {reason}");
+        if fresh {
+            self.emit("peer_rejected", serde_json::json!({ "reason": reason })).await;
         }
+    }
+
+    /// Make `conn` the link for `peer_id`, unless an existing link is preferred.
+    async fn register(&self, peer_id: String, conn: Conn, info: PeerInfo) -> bool {
+        let replaced = {
+            let mut conns = self.connections.write().await;
+            let replaced = match conns.get(&peer_id) {
+                Some(existing) if existing.id != conn.id => {
+                    if !prefer(&self.peer_id, &peer_id, &conn, existing) {
+                        return false;
+                    }
+                    Some(existing.clone())
+                }
+                _ => None,
+            };
+            conns.insert(peer_id.clone(), conn.clone());
+            replaced
+        };
+        let sync = self.sync.read().await.clone();
+        if let Some(old) = replaced {
+            info!("Replacing link to {peer_id} (conn {} → {})", old.id, conn.id);
+            old.close();
+            if let Some(s) = &sync {
+                s.peer_down(old.id);
+            }
+        }
+        self.peer_info.write().await.insert(peer_id.clone(), info.clone());
+        self.emit("peer_joined", serde_json::to_value(&info).unwrap_or_default()).await;
+        if let Some(s) = &sync {
+            attach_sync(s, &conn);
+        }
+        true
+    }
+
+    /// Remove a link — but only if it is still the registered one. A link that
+    /// lost to a newer one must not take the newer one down with it.
+    async fn unregister(&self, peer_id: &str, conn_id: u64) {
+        let removed = {
+            let mut conns = self.connections.write().await;
+            match conns.get(peer_id) {
+                Some(c) if c.id == conn_id => conns.remove(peer_id),
+                _ => None,
+            }
+        };
+        if removed.is_some() {
+            self.peer_info.write().await.remove(peer_id);
+            if let Some(s) = self.sync.read().await.as_ref() {
+                s.peer_down(conn_id);
+            }
+            self.emit("peer_left", serde_json::json!({ "id": peer_id })).await;
+        }
+    }
+
+    async fn disconnect_all(&self) {
+        let conns: Vec<(String, Conn)> = self.connections.write().await.drain().collect();
+        self.peer_info.write().await.clear();
+        let sync = self.sync.read().await.clone();
+        for (id, c) in conns {
+            c.close();
+            if let Some(s) = &sync {
+                s.peer_down(c.id);
+            }
+            self.emit("peer_left", serde_json::json!({ "id": id })).await;
+        }
+    }
+
+    /// Attach (or detach) the workspace sync engine. Existing links are handed
+    /// to the new engine so a workspace opened after peers connected still syncs.
+    pub async fn set_sync(&self, handle: Option<SyncHandle>) {
+        *self.sync.write().await = handle.clone();
+        if let Some(h) = handle {
+            for c in self.connections.read().await.values() {
+                attach_sync(&h, c);
+            }
+        }
+    }
+
+    /// Ask the sync engine to look at paths now (instead of waiting for the
+    /// file watcher). Called after every write the app itself makes.
+    async fn hint_sync(&self, paths: Vec<String>) {
+        if let Some(s) = self.sync.read().await.as_ref() {
+            s.local_changed(paths, true);
+        }
+    }
+
+    /// Send to every peer without holding the registry lock while waiting, and
+    /// drop any peer that has stopped draining its queue.
+    async fn broadcast(&self, msg: NetworkMessage) {
+        let targets: Vec<Conn> = self.connections.read().await.values().cloned().collect();
+        for c in targets {
+            match tokio::time::timeout(SEND_TIMEOUT, c.tx.send(msg.clone())).await {
+                Ok(Ok(())) => {}
+                Ok(Err(_)) => {}
+                Err(_) => {
+                    warn!("Peer link {} not draining — closing it", c.id);
+                    c.close();
+                }
+            }
+        }
+    }
+
+    /// A local write was committed: tell peers who made it (ledger) and let
+    /// the sync engine pick up the content.
+    pub async fn broadcast_update(&self, entry: ChangelogEntry, _new_content: String) {
+        let file = entry.file.clone();
+        self.broadcast(NetworkMessage::Ledger { entry }).await;
+        self.hint_sync(vec![file]).await;
     }
 
     pub async fn broadcast_delete(&self, entry: ChangelogEntry) {
-        let msg = NetworkMessage::FileDelete { entry };
-        let conns = self.connections.read().await;
-        for (_, tx) in conns.iter() {
-            let _ = tx.send(msg.clone()).await;
-        }
+        let file = entry.file.clone();
+        self.broadcast(NetworkMessage::Ledger { entry }).await;
+        self.hint_sync(vec![file]).await;
     }
 
     pub async fn broadcast_rename(&self, entry: ChangelogEntry, from: String, to: String) {
-        let msg = NetworkMessage::FileRename { entry, from, to };
-        let conns = self.connections.read().await;
-        for (_, tx) in conns.iter() {
-            let _ = tx.send(msg.clone()).await;
-        }
+        self.broadcast(NetworkMessage::Ledger { entry }).await;
+        self.hint_sync(vec![from, to]).await;
     }
 
-    /// T1: fan a CRDT payload out to every connected peer.
     pub async fn broadcast_crdt(&self, doc: String, kind: String, data: String) {
-        let msg = NetworkMessage::Crdt { doc, kind, data };
-        let conns = self.connections.read().await;
-        for (_, tx) in conns.iter() {
-            let _ = tx.send(msg.clone()).await;
-        }
+        self.broadcast(NetworkMessage::Crdt { doc, kind, data }).await;
     }
 
-    /// T1: fan a chat line out to every connected peer.
     pub async fn broadcast_chat(&self, username: String, color: String, text: String, ts: String) {
-        let msg = NetworkMessage::Chat {
-            username,
-            color,
-            text,
-            ts,
-        };
-        let conns = self.connections.read().await;
-        for (_, tx) in conns.iter() {
-            let _ = tx.send(msg.clone()).await;
-        }
+        self.broadcast(NetworkMessage::Chat { username, color, text, ts }).await;
     }
 
-    /// T1: manually connect to a peer by address (WAN / cross-subnet where UDP
-    /// discovery can't reach). The handshake + frame cipher still gate access.
-    pub async fn connect_to(node: Arc<NetworkNode>, app: AppHandle, addr: &str) -> anyhow::Result<()> {
-        let stream = TcpStream::connect(addr).await?;
-        Self::handle_new_connection(node, app, stream, false).await;
-        Ok(())
-    }
-
-    pub async fn broadcast_status(
-        &self,
-        self_id: &str,
-        status: &str,
-        current_file: Option<String>,
-    ) {
-        let msg = NetworkMessage::PeerStatus {
+    pub async fn broadcast_status(&self, self_id: &str, status: &str, current_file: Option<String>) {
+        self.broadcast(NetworkMessage::PeerStatus {
             id: self_id.to_string(),
             status: status.to_string(),
             current_file,
-        };
-        let conns = self.connections.read().await;
-        for (_, tx) in conns.iter() {
-            let _ = tx.send(msg.clone()).await;
-        }
+        })
+        .await;
     }
 }
+
+/// Give the engine a way to talk on this link. The forwarder ends by itself
+/// when either the link or the engine goes away.
+fn attach_sync(sync: &SyncHandle, conn: &Conn) {
+    let (out_tx, mut out_rx) = tokio::sync::mpsc::unbounded_channel::<SyncMessage>();
+    let link = conn.tx.clone();
+    tokio::spawn(async move {
+        while let Some(msg) = out_rx.recv().await {
+            if link.send(NetworkMessage::Sync { msg }).await.is_err() {
+                break;
+            }
+        }
+    });
+    sync.peer_up(conn.id, out_tx);
+}
+
+#[cfg(test)]
+#[path = "network_tests.rs"]
+mod network_tests;

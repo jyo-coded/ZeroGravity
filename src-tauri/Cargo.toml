@@ -73,6 +73,18 @@ portable-pty = "0.8"
 base64 = "0.22"
 if-addrs = "0.13"
 
+# Workspace sync (see docs/SYNC.md).
+# rusqlite: the per-device sync index (versions, hashes, peer progress) needs
+# transactions and constraints; `bundled` avoids needing a system SQLite on Windows.
+rusqlite = { version = "0.41", features = ["bundled"] }
+# ignore: exact .gitignore semantics (negation, anchoring, nested files) so peers
+# agree on which files belong to the workspace.
+ignore = "0.4"
+# iroh: links between peers on different networks (QUIC with hole punching and
+# an encrypted-relay fallback, dialed by public key). Optional transport next to
+# LAN TCP; see docs/SYNC.md for what it depends on.
+iroh = "1"
+
 [features]
 default = ["custom-protocol"]
 custom-protocol = ["tauri/custom-protocol"]

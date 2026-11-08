@@ -175,6 +175,10 @@ export async function getNetworkInfo(): Promise<{
   /** The primary address, kept for callers that want a single value. */
   ip: string
   addresses: LocalAddress[]
+  /** Cross-network connection ticket (null when cross-network links are off). */
+  ticket?: string | null
+  /** False until the ticket includes a relay, i.e. works from other networks. */
+  relay_ready?: boolean
 }> {
   return invoke('get_network_info')
 }

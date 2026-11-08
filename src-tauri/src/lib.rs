@@ -9,6 +9,7 @@ mod context_scanner;
 mod dap;
 mod git;
 mod graph;
+mod iroh_link;
 mod lsp;
 mod model;
 mod network;
@@ -16,8 +17,10 @@ mod orchestrator;
 mod parser;
 mod rotation;
 mod semindex;
+mod sync;
 mod terminal;
 mod types;
+mod workspace_sync;
 
 use commands::AppState;
 use tauri::Manager; // brings `.state()` into scope for the window-event hook

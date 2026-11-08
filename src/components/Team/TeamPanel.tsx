@@ -20,6 +20,8 @@ export function TeamPanel() {
   const [net, setNet] = useState<{
     tcp_port: number
     addresses: { interface: string; ip: string; primary: boolean }[]
+    ticket: string | null
+    relayReady: boolean
   } | null>(null)
   const [copied, setCopied] = useState<string | null>(null)
   const [connectAddr, setConnectAddr] = useState('')
@@ -27,15 +29,26 @@ export function TeamPanel() {
   const logRef = useRef<HTMLDivElement>(null)
 
   useEffect(() => {
-    api.getNetworkInfo()
-      .then((n) => setNet({
-        tcp_port: n.tcp_port,
-        // Older payloads only carried a single `ip`; keep working with those.
-        addresses: n.addresses?.length
-          ? n.addresses
-          : [{ interface: 'network', ip: n.ip, primary: true }],
-      }))
-      .catch(() => setNet(null))
+    let alive = true
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const load = () => api.getNetworkInfo()
+      .then((n) => {
+        if (!alive) return
+        setNet({
+          tcp_port: n.tcp_port,
+          // Older payloads only carried a single `ip`; keep working with those.
+          addresses: n.addresses?.length
+            ? n.addresses
+            : [{ interface: 'network', ip: n.ip, primary: true }],
+          ticket: n.ticket ?? null,
+          relayReady: Boolean(n.relay_ready),
+        })
+        // Until the relay is reached the ticket only works locally: refresh.
+        if (n.ticket && !n.relay_ready) timer = setTimeout(load, 5000)
+      })
+      .catch(() => { if (alive) setNet(null) })
+    load()
+    return () => { alive = false; clearTimeout(timer) }
   }, [])
 
   useEffect(() => {
@@ -150,6 +163,39 @@ export function TeamPanel() {
 
       {/* WAN connect */}
       <div className="p-2 shrink-0 space-y-1.5" style={{ borderTop: '0.5px solid rgba(255,255,255,0.05)' }}>
+        {/* Cross-network ticket: works from any network once a relay is reached. */}
+        {net?.ticket && (
+          <div className="space-y-1">
+            <span className="text-[11px] font-mono tracking-widest uppercase text-text-muted/50">
+              Connection ticket
+            </span>
+            <div className="flex items-center gap-1.5">
+              <code
+                className="text-[12px] font-mono flex-1 truncate"
+                style={{ color: net.relayReady ? 'rgba(0,200,255,0.8)' : 'rgba(255,255,255,0.45)' }}
+                title={net.ticket}
+              >
+                {net.ticket}
+              </code>
+              <button
+                onClick={() => {
+                  navigator.clipboard.writeText(net.ticket!).then(() => {
+                    setCopied('ticket'); setTimeout(() => setCopied(null), 1500)
+                  })
+                }}
+                className="p-0.5 text-text-muted hover:text-cyan transition-colors shrink-0"
+                title="Copy connection ticket"
+              >
+                {copied === 'ticket' ? <Check size={11} className="text-green" /> : <Copy size={11} />}
+              </button>
+            </div>
+            <p className="text-[10px] text-text-muted/60 leading-snug">
+              {net.relayReady
+                ? 'Send this to a teammate on another network. After the first connection you reconnect automatically.'
+                : 'Reaching a relay… until then this ticket only works on networks that can reach you directly.'}
+            </p>
+          </div>
+        )}
         {/* Every address this machine has, not just the internet-facing one.
             A teammate in a VM or behind a VPN often has to use one of the others,
             so the interface name is shown to make the choice obvious. */}
@@ -197,7 +243,7 @@ export function TeamPanel() {
             value={connectAddr}
             onChange={(e) => setConnectAddr(e.target.value)}
             onKeyDown={(e) => { if (e.key === 'Enter') connect() }}
-            placeholder="peer ip:port (WAN)"
+            placeholder="ticket or ip:port"
             className="flex-1 min-w-0 bg-transparent py-1.5 text-[12px] font-mono text-text-primary placeholder-text-dim outline-none"
           />
           <button
@@ -210,7 +256,7 @@ export function TeamPanel() {
           </button>
         </div>
         <p className="text-[11px] text-text-muted/40 leading-tight">
-          Same LAN auto-discovers. Across networks, share your address (port-forward may be needed).
+          Same LAN auto-discovers. Across networks, share your connection ticket.
         </p>
       </div>
     </motion.div>

@@ -51,6 +51,8 @@ pub struct AppState {
     /// just fired as an event) so a resolver panel can repopulate after a reload
     /// instead of stranding an unresolved conflict off-screen.
     pub pending_conflicts: Arc<Mutex<Vec<ConflictInfo>>>,
+    /// The workspace sync engine for the open project (see crate::sync).
+    pub sync: Mutex<Option<crate::sync::SyncHandle>>,
 }
 
 impl AppState {
@@ -73,6 +75,7 @@ impl AppState {
             lsp: Arc::new(crate::lsp::LspManager::new()),
             semindex: Arc::new(Mutex::new(crate::semindex::SemIndex::default())),
             pending_conflicts: Arc::new(Mutex::new(Vec::new())),
+            sync: Mutex::new(None),
         }
     }
 }
@@ -237,13 +240,23 @@ pub async fn start_network(
 ) -> Result<(), String> {
     NetworkNode::start(
         state.network.clone(),
-        app_handle,
+        Arc::new(crate::workspace_sync::TauriHost { app: app_handle.clone() }),
         &invite_code,
         &passphrase,
         identity,
     )
     .await
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string())?;
+    // Cross-network links are optional: a failure (offline, blocked) is
+    // reported but never stops LAN collaboration.
+    if let Err(e) = crate::workspace_sync::start_iroh(&app_handle, state.network.clone()).await {
+        log::warn!("cross-network links unavailable: {e}");
+        let _ = app_handle.emit(
+            "sync://error",
+            json!({ "path": null, "message": format!("Cross-network connections unavailable: {e}") }),
+        );
+    }
+    Ok(())
 }
 
 // ─── Identity ─────────────────────────────────────────────────────────────────
@@ -377,6 +390,13 @@ pub async fn create_project(
     )
     .await;
 
+    // Workspace sync for this folder. A failure here must not block opening
+    // the project; it is reported and the editor works locally.
+    if let Err(e) = crate::workspace_sync::ensure_sync(&app, &state, root.clone(), &code).await {
+        log::error!("sync unavailable: {e}");
+        let _ = app.emit("sync://error", json!({ "path": null, "message": format!("Sync unavailable: {e}") }));
+    }
+
     Ok(project)
 }
 
@@ -470,6 +490,13 @@ pub async fn join_project(
                 .ok();
             }
         }
+    }
+
+    if let Err(e) =
+        crate::workspace_sync::ensure_sync(&app, &state, root.clone(), &invite_code.to_uppercase()).await
+    {
+        log::error!("sync unavailable: {e}");
+        let _ = app.emit("sync://error", json!({ "path": null, "message": format!("Sync unavailable: {e}") }));
     }
 
     Ok(project)
@@ -747,6 +774,8 @@ pub async fn commit_write(
         .intercept_write(payload, username, model_label, changelog, root)
         .await
         .map_err(|e| e.to_string())?;
+    // Never hold the ledger lock while waiting on the network.
+    drop(cl_lock);
 
     state.network.broadcast_update(entry.clone(), content).await;
 
@@ -1022,8 +1051,13 @@ pub async fn get_network_info(state: State<'_, AppState>) -> Result<serde_json::
         .first()
         .map(|(_, ip, _)| ip.clone())
         .unwrap_or_else(|| "127.0.0.1".to_string());
+    let ticket = crate::iroh_link::my_ticket_status(&state.network).await;
+    let endpoint_id = crate::iroh_link::my_id(&state.network).await;
     Ok(json!({
         "peer_id": state.network.peer_id.clone(),
+        "ticket": ticket.as_ref().map(|(t, _)| t.clone()),
+        "relay_ready": ticket.as_ref().map(|(_, r)| *r).unwrap_or(false),
+        "endpoint_id": endpoint_id,
         "tcp_port": port,
         "ip": ip,
         "addresses": addrs
@@ -1037,12 +1071,13 @@ pub async fn get_network_info(state: State<'_, AppState>) -> Result<serde_json::
 
 /// T1: manually connect to a peer at ip:port (bypasses UDP discovery).
 #[tauri::command]
-pub async fn connect_peer(
-    addr: String,
-    state: State<'_, AppState>,
-    app: AppHandle,
-) -> Result<(), String> {
-    crate::network::NetworkNode::connect_to(state.network.clone(), app, &addr)
+pub async fn connect_peer(addr: String, state: State<'_, AppState>) -> Result<(), String> {
+    if addr.trim().starts_with(crate::iroh_link::TICKET_PREFIX) {
+        return crate::iroh_link::dial_ticket(state.network.clone(), &addr)
+            .await
+            .map_err(|e| format!("Could not reach that ticket: {e}"));
+    }
+    crate::network::NetworkNode::connect_to(state.network.clone(), &addr)
         .await
         .map_err(|e| format!("Could not connect to {}: {}", addr, e))
 }

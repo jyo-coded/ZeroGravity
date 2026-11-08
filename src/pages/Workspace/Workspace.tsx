@@ -61,6 +61,24 @@ export function Workspace() {
         await loadFileTree()
         if (identity && inviteCode) {
           try {
+            // Registered before the network starts: a refusal or sync failure
+            // can be reported during startup, and a silent failure here is
+            // exactly what made "it doesn't sync" impossible to diagnose.
+            listenerCleanups.push(listen('sync://error', (e: any) => {
+              const { path, message } = e.payload ?? {}
+              useAppStore.getState().addNotification({
+                type: 'error',
+                detail: 'Sync',
+                message: path ? `${path}: ${message}` : String(message ?? 'Sync error'),
+              })
+            }))
+            listenerCleanups.push(listen('peer_rejected', (e: any) => {
+              useAppStore.getState().addNotification({
+                type: 'error',
+                detail: 'Connection refused',
+                message: String(e.payload?.reason ?? 'A peer could not be connected'),
+              })
+            }))
             await api.startNetwork(inviteCode, projectPassphrase, identity)
             listenerCleanups.push(listen('peer_joined', (e: any) => addCollaborator(e.payload)))
             listenerCleanups.push(listen('peer_left', (e: any) => removeCollaborator(e.payload.id)))
